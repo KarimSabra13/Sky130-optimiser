@@ -70,7 +70,7 @@ Nous recommandons **uv** pour une gestion rapide des dépendances.
 
 ```bash
 git clone <URL_DU_REPO>
-cd sky130_rl_opt
+cd Sky130-optimiser
 
 # Installation de l'environnement virtuel
 uv venv
@@ -95,7 +95,11 @@ export PDK_ROOT=/chemin/vers/votre/sky130_pdk
 **Option B : PDK Local**
 
 ```bash
+cd ~/Sky130-optimiser
+
 export PDK_ROOT="$(pwd)/pdks"
+uv run ciel ls-remote --pdk-family sky130
+uv run ciel enable --pdk-family sky130   d400e26845538beaeb7cc5fdb9bfc06c30ea27cb
 
 ```
 
