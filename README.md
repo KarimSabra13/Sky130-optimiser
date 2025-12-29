@@ -1,8 +1,9 @@
+```
 
----
 
-```markdown
+```
 # SKY130 RL StdCell Optimizer
+
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue?logo=python)
 ![Ngspice](https://img.shields.io/badge/backend-ngspice-red)
@@ -15,20 +16,8 @@ Ce projet automatise le dimensionnement des transistors pour trouver le meilleur
 * **SN** : Facteur d’échelle (Width) pour les transistors **NMOS**
 * **SP** : Facteur d’échelle (Width) pour les transistors **PMOS**
 
----
 
-##  Architecture du Flow
 
-Le diagramme ci-dessous illustre la boucle d'optimisation :
-
-```mermaid
-graph LR
-    A[Agent RL (SAC)] -->|Action: SN, SP| B(Générateur Spice)
-    B -->|Netlist .cir| C{Ngspice Simulation}
-    C -->|Logs & Waveforms| D[Analyseur de Métriques]
-    D -->|Reward: tp_max, pstatic, area| A
-
-```
 
 ##  Fonctionnalités
 
@@ -205,3 +194,4 @@ Ceci est souvent normal si l'optimum est proche du point de départ ou si les co
 ```
 
 ```
+
