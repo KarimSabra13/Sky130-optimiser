@@ -5,12 +5,7 @@
 # SKY130 RL StdCell Optimizer
 
 
-![Python](https://img.shields.io/badge/python-3.10%2B-blue?logo=python)
-![Ngspice](https://img.shields.io/badge/backend-ngspice-red)
-![Streamlit](https://img.shields.io/badge/frontend-streamlit-FF4B4B)
-![License](https://img.shields.io/badge/license-MIT-green)
-
-**Outil Linux avancé pour l'optimisation de cellules standards SKY130 via Reinforcement Learning.**
+**Outil pour l'optimisation de cellules standards SKY130 via Reinforcement Learning.**
 
 Ce projet automatise le dimensionnement des transistors pour trouver le meilleur compromis entre **timing**, **puissance** et **surface**. Il utilise des simulations SPICE (ngspice) pilotées par un agent RL (Soft Actor-Critic) pour ajuster les facteurs d'échelle :
 * **SN** : Facteur d’échelle (Width) pour les transistors **NMOS**
@@ -194,4 +189,5 @@ Ceci est souvent normal si l'optimum est proche du point de départ ou si les co
 ```
 
 ```
+
 
