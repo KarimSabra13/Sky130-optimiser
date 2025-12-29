@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Virtual env
+.venv/
+venv/
+
+# Streamlit
+.streamlit/
+
+# Runtime outputs
+logs/
+runs/
+build/stdcell_auto/
+out/stdcell_last.json
+out/*__progress.jsonl
+out/*__best.json
+out/*__config.json
+out/gui_run_history.jsonl
+models/*.zip
+
+# OS
+.DS_Store
+
+# Windows leftovers
+*:Zone.Identifier
+
+# PDK (do not commit unless you are sure about licensing)
+pdks/
+
