@@ -1,4 +1,4 @@
-```markdown
+```
 # SKY130 RL StdCell Optimizer
 
 Outil Linux pour optimiser une cellule standard **SKY130** en ajustant deux facteurs de sizing :
@@ -281,3 +281,4 @@ Attention : le PDK SKY130 a ses propres licences, ne pas le redistribuer sans v√
 
 ```
 ```
+
