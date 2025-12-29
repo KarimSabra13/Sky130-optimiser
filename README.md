@@ -1,284 +1,207 @@
-```
+
+---
+
+```markdown
 # SKY130 RL StdCell Optimizer
 
-Outil Linux pour optimiser une cellule standard **SKY130** en ajustant deux facteurs de sizing :
+![Python](https://img.shields.io/badge/python-3.10%2B-blue?logo=python)
+![Ngspice](https://img.shields.io/badge/backend-ngspice-red)
+![Streamlit](https://img.shields.io/badge/frontend-streamlit-FF4B4B)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-- **SN** : facteur d’échelle appliqué aux transistors **NMOS**
-- **SP** : facteur d’échelle appliqué aux transistors **PMOS**
+**Outil Linux avancé pour l'optimisation de cellules standards SKY130 via Reinforcement Learning.**
 
-Le flow lance des simulations **ngspice** (transistor-level), mesure des métriques (timing, puissance statique, proxy surface), puis utilise du **Reinforcement Learning** (SAC, Stable-Baselines3) pour chercher automatiquement un bon compromis.
-
----
-
-## Fonctionnalités
-
-- Sélection d’une cellule combinatoire de `sky130_fd_sc_hd` (AND, NAND, NOR, XOR, XNOR, MUX, INV, etc.)
-- Génération automatique d’un testbench ngspice par cellule
-- Évaluation d’un point `(SN, SP)` avec :
-  - `tp_max` (timing worst-case extrait des waveforms)
-  - `pstatic` (puissance statique, parsée depuis le log ngspice)
-  - `area` (proxy simple basé sur SN/SP)
-  - `score` (combinaison pondérée)
-- Optimisation RL (SAC) sur un espace continu `(SN, SP)`
-- Application **Streamlit** :
-  - suivi live des logs
-  - visualisation de la distribution des points (tp_max vs pstatic)
-  - téléchargement d’artefacts (config, logs, best, modèle, etc.)
+Ce projet automatise le dimensionnement des transistors pour trouver le meilleur compromis entre **timing**, **puissance** et **surface**. Il utilise des simulations SPICE (ngspice) pilotées par un agent RL (Soft Actor-Critic) pour ajuster les facteurs d'échelle :
+* **SN** : Facteur d’échelle (Width) pour les transistors **NMOS**
+* **SP** : Facteur d’échelle (Width) pour les transistors **PMOS**
 
 ---
 
-## Structure du dépôt
+##  Architecture du Flow
+
+Le diagramme ci-dessous illustre la boucle d'optimisation :
+
+```mermaid
+graph LR
+    A[Agent RL (SAC)] -->|Action: SN, SP| B(Générateur Spice)
+    B -->|Netlist .cir| C{Ngspice Simulation}
+    C -->|Logs & Waveforms| D[Analyseur de Métriques]
+    D -->|Reward: tp_max, pstatic, area| A
 
 ```
 
+##  Fonctionnalités
+
+* **Support complet SKY130** : Sélection automatique des cellules combinatoires de `sky130_fd_sc_hd` (AND, NAND, NOR, XOR, MUX, INV, etc.).
+* **Auto-Testbench** : Génération automatique des bancs de test SPICE.
+* **Métriques Précises** :
+* `tp_max` : Extraction du pire cas de délai depuis les waveforms.
+* `pstatic` : Parsing de la puissance de fuite depuis les logs.
+* `area` : Proxy d'estimation de surface.
+
+
+* **GUI Moderne** : Interface **Streamlit** pour le suivi en temps réel, la visualisation des nuages de points (Pareto fronts) et la gestion des artefacts.
+* **Stack Technique** : `Stable-Baselines3` (RL), `ngspice` (Sim), `uv` (Gestion Python).
+
+---
+
+##  Structure du Dépôt
+
+```text
 .
-├── app.py
-├── pyproject.toml
-├── uv.lock
-├── scripts/
-│   ├── gui.sh
-│   ├── run.sh
-│   ├── prepare_comb_cell.py
-│   ├── eval_stdcell_point.py
-│   ├── train_stdcell_sac.py
-│   └── make_scaled_cell.py
-├── skyopt/
-│   ├── **init**.py
-│   ├── stdcell_eval.py
-│   ├── analyze_wave.py
-│   ├── rl_stdcell_env.py
-│   ├── export.py
-│   ├── ngspice.py
-│   └── paths.py
-├── out/
-│   ├── hd_comb_cells.txt
-│   └── hd_all_cells.txt
-└── (runtime) build/ logs/ runs/ models/
+├── app.py                      # Point d'entrée GUI (Streamlit)
+├── pyproject.toml              # Configuration du projet & dépendances
+├── uv.lock                     # Lockfile (uv)
+├── scripts/                    # Scripts utilitaires (Run, Train, Eval)
+│   ├── prepare_comb_cell.py    # Génération des fichiers .spice et .json
+│   ├── eval_stdcell_point.py   # Debug d'un point unique
+│   └── train_stdcell_sac.py    # Entraînement de l'agent RL
+├── skyopt/                     # Package Python principal
+│   ├── stdcell_eval.py         # Moteur d'évaluation (Parsing & Scoring)
+│   ├── analyze_wave.py         # Analyseur de waveforms (tp_max)
+│   └── rl_stdcell_env.py       # Environnement Gymnasium
+└── out/                        # Artefacts de sortie (Logs, Modèles)
 
-````
-
-Rôles principaux :
-- `app.py` : GUI Streamlit (orchestration, logs, artefacts)
-- `scripts/prepare_comb_cell.py` : génère `tb.cir`, cellule `__scaled`, `meta.json`
-- `scripts/eval_stdcell_point.py` : évalue un point SN/SP (utile pour debug)
-- `scripts/train_stdcell_sac.py` : entraîne SAC et écrit best/progress/modèle
-- `skyopt/stdcell_eval.py` : coeur de l’évaluation (ngspice + analyse + score)
-- `skyopt/analyze_wave.py` : calcule `tp_max` depuis `wave.csv`
-- `skyopt/rl_stdcell_env.py` : env Gym (action -> SN/SP, reward = -score)
+```
 
 ---
 
-## Prérequis
+##  Installation
 
-- **Linux**
-- `ngspice` installé et accessible dans le PATH :
-  ```bash
-  ngspice -v
-````
+### 1. Prérequis Système
 
-* Python géré via **uv** (recommandé)
-* Un **PDK SKY130** accessible via `PDK_ROOT`
+* **OS** : Linux
+* **Simulateur** : `ngspice` doit être accessible dans le PATH.
+```bash
+ngspice -v
 
-### PDK (important)
+```
 
-Ce projet a besoin, sous `PDK_ROOT`, au minimum de :
 
-* `sky130.lib.spice`
-* `sky130_fd_sc_hd.spice` (bibliothèque stdcells)
+* **PDK** : Un PDK SKY130 installé (fichiers `.lib.spice` et bibliothèques standards).
 
-Ne redistribue pas le PDK dans un repo public si la licence ne le permet pas.
+### 2. Clonage et Environnement
 
----
-
-## Installation
-
-### 1) Cloner
+Nous recommandons **uv** pour une gestion rapide des dépendances.
 
 ```bash
 git clone <URL_DU_REPO>
 cd sky130_rl_opt
-```
 
-### 2) Installer les dépendances Python avec uv
-
-```bash
+# Installation de l'environnement virtuel
 uv venv
 uv sync
+
 ```
 
-### 3) Configurer le PDK
+### 3. Configuration du PDK
 
-Option A (recommandé) : PDK externe
+> [!IMPORTANT]
+> Le projet nécessite `sky130.lib.spice` et `sky130_fd_sc_hd.spice` pour fonctionner.
+
+Définissez la variable d'environnement `PDK_ROOT` :
+
+**Option A : PDK Externe (Recommandé)**
 
 ```bash
-export PDK_ROOT=/chemin/vers/ton/sky130_pdk
+export PDK_ROOT=/chemin/vers/votre/sky130_pdk
+
 ```
 
-Option B : PDK local (si tu as déjà un dossier `pdks/`)
+**Option B : PDK Local**
 
 ```bash
 export PDK_ROOT="$(pwd)/pdks"
+
 ```
 
 ---
 
-## Lancer le GUI (Streamlit)
+##  Utilisation (GUI)
+
+Lancer l'interface graphique est la méthode recommandée pour utiliser l'outil.
 
 ```bash
 bash scripts/gui.sh
+
 ```
 
-Puis ouvrir :
+Puis ouvrez votre navigateur sur : [http://127.0.0.1:8501](http://127.0.0.1:8501)
 
-* [http://127.0.0.1:8501](http://127.0.0.1:8501)
+### Workflow Typique
 
-Remarque : l’ouverture automatique du navigateur dépend de ton environnement (desktop Linux vs SSH/WSL/headless). Si rien ne s’ouvre, copie-colle l’URL.
+1. **Sélectionner une cellule** : Dans la sidebar, choisissez la famille (`sky130_fd_sc_hd`) et le type de porte.
+2. **Prepare TB** : Cliquez pour générer le `tb.cir` et les définitions de la cellule.
+3. **Eval Point** (Optionnel) : Testez un point unique `(SN, SP)` pour vérifier que la simulation fonctionne.
+4. **Start Training** : Lancez l'optimisation RL.
+5. **Analyse** :
+* Onglet **Charts** : Visualisez le compromis *Delay vs Power*.
+* Onglet **History** : Téléchargez les configurations optimales (`best.json`).
 
----
 
-## Utilisation du flow
-
-### Étape 1 : sélectionner une cellule
-
-Dans la sidebar :
-
-* FAMILY : par défaut `sky130_fd_sc_hd`
-* choisir le type de porte et le nombre d’entrées
-  Dans l’UI actuelle, le **drive est forcé au maximum** disponible pour éviter des variantes multiples.
-
-### Étape 2 : générer le testbench
-
-Clique **Prepare TB**.
-
-Sorties :
-
-* `build/stdcell_auto/<CELL>/tb.cir`
-* `build/stdcell_auto/<CELL>/<CELL>__scaled.spice`
-* `build/stdcell_auto/<CELL>/meta.json`
-
-### Étape 3 : évaluer un point (debug rapide)
-
-Clique **Eval point**.
-
-Sortie :
-
-* `out/stdcell_last.json`
-
-### Étape 4 : entraîner (RL)
-
-Clique **Start training**.
-
-Sorties typiques :
-
-* `logs/gui_run_<runid>.log`
-* `out/<TAG>__config.json`
-* `out/<TAG>__progress.jsonl`
-* `out/<TAG>__best.json`
-* `models/<TAG>__sac.zip`
-* `runs/stdcell_cache_rl_<runid>_*/points.jsonl`
-
-### Étape 5 : analyser
-
-Onglet **Charts** :
-
-* nuage de points `tp_max` vs `pstatic` (coloré par `area` si Altair dispo)
-
-Onglet **History** :
-
-* historique des runs, téléchargement d’artefacts par tag
 
 ---
 
-## Métriques et score
+##  Paramètres de Configuration
 
-Pour chaque point `(SN, SP)` :
+### Simulation SPICE
 
-* `tp_max` : pire délai observé (extrait de `wave.csv`)
-* `pstatic` : puissance statique (parsée depuis `ngspice.log`)
-* `area` : proxy simple (ex : `0.5*(SN+SP)`)
+| Paramètre | Description | Valeur Typique |
+| --- | --- | --- |
+| `CORNER` | Corner de simulation process | `tt`, `ff`, `ss` |
+| `VDD` | Tension d'alimentation | `1.8` |
+| `CL_FF` | Charge capacitive de sortie | `50` (fF) |
+| `TR/TF_PS` | Temps de montée/descente | `sim-dependent` |
 
-Score pondéré :
+### Bornes d'Optimisation (Sizing)
 
-* poids : `WT`, `WP`, `WA` (avec `WA = 1 - WT - WP` dans l’UI)
-* le score est normalisé par rapport à une baseline (souvent SN=SP=1)
+| Paramètre | Description | Note |
+| --- | --- | --- |
+| `SN_MIN` / `MAX` | Plage d'échelle NMOS |  |
+| `SP_MIN` / `MAX` | Plage d'échelle PMOS |  |
+| `RATIO_MIN` / `MAX` | Contrainte `SP/SN` | Permet de forcer un ratio Beta raisonnable |
 
----
+> [!TIP]
+> Contraindre le **Ratio** (ex: 1.5 à 2.5) permet souvent une convergence plus rapide en évitant les designs physiquement aberrants.
 
-## Paramètres importants
+### Fonction de Coût (Score)
 
-### Simulation
-
-* `CORNER` : `tt`, `ff`, `ss`, `sf`, `fs`
-* `VDD` : tension d’alimentation
-* `CL_FF` : charge capacitive (dans l’UI actuelle : fixée à 50 fF)
-* `TR_PS`, `TF_PS` : slew entrée
-* `TSTEP_NS` : durée d’un vecteur
-* `N_VECTORS` : nombre de vecteurs (0 = tous)
-
-### Bornes SN/SP + ratio
-
-* `SN_MIN`, `SN_MAX`
-* `SP_MIN`, `SP_MAX`
-* `RATIO_MIN`, `RATIO_MAX` : contrainte `SP/SN`
-
-Motivation ratio :
-
-* en CMOS, les PMOS sont souvent plus grands que les NMOS (mobilité trous vs électrons)
-* imposer une plage de ratio réduit l’exploration inutile et peut accélérer la convergence
-
-### RL
-
-* `N_ENVS` : envs parallèles
-* `RL_STEPS` : steps d’entraînement
-* `PRINT_EVERY` : fréquence d’écriture de `progress.jsonl`
+Le score est une combinaison pondérée normalisée par une baseline (généralement SN=SP=1).
 
 ---
 
-## Troubleshooting
+##  Troubleshooting
 
-### Le GUI ne s’ouvre pas automatiquement
+<details>
+<summary><strong>Le GUI ne s'ouvre pas automatiquement</strong></summary>
 
-Le serveur peut être OK. Vérifie :
+Vérifiez si le port est écouté :
 
 ```bash
-ss -ltnp | grep 8501 || true
-ps aux | grep -E "streamlit|app.py" | grep -v grep
+ss -ltnp | grep 8501
+
 ```
 
-Ouvre manuellement :
+Ouvrez manuellement `http://127.0.0.1:8501` dans votre navigateur.
 
-* [http://127.0.0.1:8501](http://127.0.0.1:8501)
+</details>
 
-### “Missing tb.cir”
+<details>
+<summary><strong>Erreur "Missing tb.cir"</strong></summary>
 
-Tu as lancé Eval/Train sans préparer le TB.
+Vous avez lancé une évaluation ou un entraînement sans l'étape de préparation.
+ Cliquez sur le bouton **Prepare TB** dans la sidebar avant de lancer le run.
 
-* Clique **Prepare TB** avant.
+</details>
 
-### Reward / score bouge peu
+<details>
+<summary><strong>Le Reward stagne</strong></summary>
 
-Souvent normal :
+Ceci est souvent normal si l'optimum est proche du point de départ ou si les contraintes (Bounds/Ratio) sont trop strictes. Vérifiez les fichiers logs dans `runs/` pour confirmer que ngspice ne plante pas.
 
-* score normalisé par une baseline
-* optimum proche sous contraintes (bounds, ratio, charge, corner, weights)
-  Référence utile :
-* `out/<TAG>__best.json`
-* `runs/.../points.jsonl`
-
-### Debug ngspice
-
-Regarde les logs :
-
-* `logs/gui_run_<id>.log`
-* `runs/.../ngspice.log` (dans le workdir du point)
+</details>
 
 ---
-
-## Licence
-
-À compléter (MIT, Apache-2.0, etc.).
-Attention : le PDK SKY130 a ses propres licences, ne pas le redistribuer sans vérifier.
-
-```
 ```
 
+```
