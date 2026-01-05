@@ -13,23 +13,39 @@ from collections import deque
 
 import streamlit as st
 
+# Optionnel: pandas pour afficher des tables facilement
 try:
     import pandas as pd
     HAS_PANDAS = True
 except Exception:
     HAS_PANDAS = False
 
+# Optionnel: altair pour faire un scatter plot propre
 try:
     import altair as alt
     HAS_ALTAIR = True
 except Exception:
     HAS_ALTAIR = False
 
+# Optionnel: auto-refresh pendant un run
 try:
     from streamlit_autorefresh import st_autorefresh
     HAS_AUTOREFRESH = True
 except Exception:
     HAS_AUTOREFRESH = False
+
+
+# ============================================================
+# But de ce fichier
+# ============================================================
+# GUI Streamlit pour piloter le flow :
+# - choisir une cellule (gate type, nb d’inputs, drive)
+# - régler les poids (wt/wp/wa) + paramètres de simu
+# - générer le testbench (Prepare TB)
+# - lancer / arrêter un entraînement RL (SAC)
+# - suivre le log en live
+# - afficher le “best” + télécharger les artefacts
+# ============================================================
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -42,13 +58,12 @@ LOG_DIR.mkdir(exist_ok=True)
 OUT_DIR.mkdir(exist_ok=True)
 MODEL_DIR.mkdir(exist_ok=True)
 
-# ---------- styling ----------
+# ---------- UI / style ----------
 st.set_page_config(page_title="SKY130 RL StdCell Optimizer", layout="wide")
 
 st.markdown(
     """
 <style>
-/* compact sidebar */
 section[data-testid="stSidebar"] .stMarkdown p { font-size: 0.95rem; }
 section[data-testid="stSidebar"] .stCaption { opacity: 0.8; }
 .small-muted { opacity: 0.75; font-size: 0.92rem; }
@@ -65,8 +80,16 @@ st.title("SKY130 RL StdCell Optimizer")
 st.caption("StdCell SN/SP optimization. Pick gate type + #inputs + drive. Train, resume preset models, export artifacts.")
 
 
-# ---------- helpers ----------
+# ============================================================
+# Helpers
+# ============================================================
+
 def load_stdcell_list(family: str) -> list[str]:
+    """
+    Charge la liste des cellules depuis out/hd_comb_cells.txt (prioritaire),
+    sinon out/hd_all_cells.txt.
+    On filtre par préfixe: f"{family}__".
+    """
     candidates: list[str] = []
     for rel in [Path("out/hd_comb_cells.txt"), Path("out/hd_all_cells.txt")]:
         if rel.exists():
@@ -77,6 +100,7 @@ def load_stdcell_list(family: str) -> list[str]:
                 candidates.append(s)
             if candidates:
                 break
+
     prefix = f"{family}__"
     candidates = [c for c in candidates if c.startswith(prefix)]
     return sorted(set(candidates))
@@ -87,10 +111,9 @@ _ALLOWED_GATES_ORDER = ["inv", "and", "nand", "or", "nor", "xor", "xnor", "mux"]
 
 def parse_cell(family: str, full: str):
     """
-    full: sky130_fd_sc_hd__and3_1
-    returns dict or None:
-      gate='and', nin=3, drive=1, base='and3_1'
-    supports: inv_*, andN_*, nandN_*, orN_*, norN_*, xorN_*, xnorN_*, mux2_*
+    Parse un nom de cellule de type:
+      sky130_fd_sc_hd__and3_1
+    Renvoie un dict (gate/nin/drive), ou None si non supporté.
     """
     prefix = f"{family}__"
     if not full.startswith(prefix):
@@ -105,7 +128,7 @@ def parse_cell(family: str, full: str):
     if m:
         return {"full": full, "base": base, "gate": m.group(1), "nin": int(m.group(2)), "drive": int(m.group(3))}
 
-    m = re.match(r"^(mux)(\d+)_(\d+)$", base)  # mux2_1 etc
+    m = re.match(r"^(mux)(\d+)_(\d+)$", base)
     if m:
         return {"full": full, "base": base, "gate": "mux", "nin": int(m.group(2)), "drive": int(m.group(3))}
 
@@ -114,8 +137,8 @@ def parse_cell(family: str, full: str):
 
 def build_catalog(family: str, cells: list[str]):
     """
-    catalog[gate][nin] -> list of entries sorted by drive
-    entry: {full, drive, base}
+    Construit un catalogue:
+      catalog[gate][nin] -> liste de variants triés par drive
     """
     cat: dict[str, dict[int, list[dict]]] = {}
     for c in cells:
@@ -126,7 +149,6 @@ def build_catalog(family: str, cells: list[str]):
         nin = int(info["nin"])
         cat.setdefault(g, {}).setdefault(nin, []).append(info)
 
-    # sort drives
     for g in cat:
         for nin in cat[g]:
             cat[g][nin] = sorted(cat[g][nin], key=lambda x: int(x["drive"]))
@@ -134,6 +156,7 @@ def build_catalog(family: str, cells: list[str]):
 
 
 def tail_file(path: Path, n: int = 220) -> str:
+    """Retourne les n dernières lignes d’un fichier (pratique pour log live)."""
     if not path.exists():
         return ""
     dq = deque(maxlen=n)
@@ -144,10 +167,12 @@ def tail_file(path: Path, n: int = 220) -> str:
 
 
 def is_running(proc) -> bool:
+    """True si le process Popen est vivant."""
     return proc is not None and proc.poll() is None
 
 
 def append_history(rec: dict) -> None:
+    """Ajoute un event dans un fichier JSONL (START/STOP/DONE)."""
     try:
         with HISTORY_PATH.open("a") as f:
             f.write(json.dumps(rec) + "\n")
@@ -156,6 +181,7 @@ def append_history(rec: dict) -> None:
 
 
 def read_history(limit: int = 400) -> list[dict]:
+    """Lit les derniers events JSONL."""
     if not HISTORY_PATH.exists():
         return []
     rows = []
@@ -171,7 +197,10 @@ def read_history(limit: int = 400) -> list[dict]:
 
 
 def run_cmd(args: list[str], env: dict, log_path: Path) -> int:
-    # Export env vars so subprocess sees CELL/CORNER/... (needed by prepare_comb_cell.py)
+    """
+    Lance une commande bash et redirige stdout/stderr dans le log.
+    On exporte les variables d’environnement pour les scripts Python.
+    """
     export_lines = "\n".join([f'export {k}="{v}"' for k, v in env.items()])
     cmd_line = " ".join([shlex.quote(a) for a in args])
     cmd = f"""
@@ -186,10 +215,21 @@ export PDK_ROOT="{env.get('PDK_ROOT', str(PROJECT_ROOT / 'pdks'))}"
         lf.write(cmd_line + "\n")
         lf.flush()
         import subprocess
-        r = subprocess.run(["bash", "-lc", cmd], cwd=str(PROJECT_ROOT),
-                           stdout=lf, stderr=subprocess.STDOUT, text=True)
+        r = subprocess.run(
+            ["bash", "-lc", cmd],
+            cwd=str(PROJECT_ROOT),
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
         return int(r.returncode)
+
+
 def start_training(env: dict, log_path: Path):
+    """
+    Démarre l’entraînement RL en arrière-plan (Popen),
+    et écrit tout dans le log.
+    """
     import subprocess
     exports = " ".join([f'{k}="{v}"' for k, v in env.items()])
     train_script = env.get("TRAIN_SCRIPT", "scripts/train_stdcell_sac.py")
@@ -215,6 +255,7 @@ export PDK_ROOT="{env.get('PDK_ROOT', str(PROJECT_ROOT / 'pdks'))}"
 
 
 def stop_training(proc):
+    """Arrête le process d’entraînement proprement (terminate puis kill si besoin)."""
     import subprocess
     if proc is None:
         return
@@ -229,6 +270,7 @@ def stop_training(proc):
 
 
 def read_jsonl(path: Path, limit: int = 8000) -> list[dict]:
+    """Lit un fichier JSONL (les dernières lignes)."""
     if not path.exists():
         return []
     out = []
@@ -244,10 +286,16 @@ def read_jsonl(path: Path, limit: int = 8000) -> list[dict]:
 
 
 def collect_points_for_run(run_id: str) -> list[dict]:
+    """
+    Rassemble tous les points.jsonl des workers (SubprocVecEnv).
+    Le pattern vise runs/stdcell_cache_rl_<runid>_<pid>/points.jsonl
+    """
     pts = []
     pat = str(PROJECT_ROOT / "runs" / f"stdcell_cache_rl_{run_id}_*/points.jsonl")
     for fp in glob.glob(pat):
         pts.extend(read_jsonl(Path(fp), limit=20000))
+
+    # Petit “dedup” simple
     uniq = []
     seen = set()
     for r in pts:
@@ -260,6 +308,7 @@ def collect_points_for_run(run_id: str) -> list[dict]:
 
 
 def make_artifact_zip(files: list[tuple[str, Path]]) -> bytes:
+    """Crée un zip en mémoire (pour st.download_button)."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
         for arcname, p in files:
@@ -269,6 +318,7 @@ def make_artifact_zip(files: list[tuple[str, Path]]) -> bytes:
 
 
 def preset_short(preset: str) -> str:
+    """Nom court du preset (utile pour resume)."""
     if preset == "Timing-focused":
         return "timing"
     if preset == "Power-focused":
@@ -279,10 +329,14 @@ def preset_short(preset: str) -> str:
 
 
 def almost_equal(a: float, b: float, tol: float = 1e-9) -> bool:
+    """Comparaison flottante simple."""
     return abs(float(a) - float(b)) <= tol
 
 
-# ---------- session state ----------
+# ============================================================
+# Session state (pour garder proc/log/run_id entre refreshs)
+# ============================================================
+
 if "proc" not in st.session_state:
     st.session_state.proc = None
 if "log_path" not in st.session_state:
@@ -295,7 +349,10 @@ if "done_recorded" not in st.session_state:
     st.session_state.done_recorded = False
 
 
-# ---------- Sidebar ----------
+# ============================================================
+# Sidebar: configuration + boutons de contrôle
+# ============================================================
+
 with st.sidebar:
     st.header("Configuration")
 
@@ -329,7 +386,7 @@ with st.sidebar:
         cell = f"{family}__and2_1"
         drive = 1
     else:
-        # FORCE: highest drive (no UI)
+        # Choix forcé: drive max (pas de UI pour ça)
         vsel = max(variants, key=lambda x: int(x["drive"]))
         drive = int(vsel["drive"])
         cell = vsel["full"]
@@ -342,8 +399,13 @@ with st.sidebar:
 
     st.divider()
 
+    # ---------- poids ----------
     st.subheader("Weights")
-    preset = st.selectbox("Preset", ["Balanced", "Timing-focused", "Power-focused", "Area-focused", "Custom"], index=0)
+    preset = st.selectbox(
+        "Preset",
+        ["Balanced", "Timing-focused", "Power-focused", "Area-focused", "Custom"],
+        index=0,
+    )
 
     if preset == "Timing-focused":
         wt, wp = 0.75, 0.20
@@ -368,11 +430,12 @@ with st.sidebar:
 
     st.divider()
 
+    # ---------- simu ----------
     st.subheader("Simulation (fixed load)")
     corner = st.selectbox("Corner", ["tt", "ff", "ss", "sf", "fs"], index=0)
     vdd = st.number_input("VDD (V)", 0.8, 3.3, 1.8, 0.05)
 
-    # FORCE: Cload = 50 fF (no UI)
+    # Choix forcé: cl_ff fixe
     cl_ff = 50.0
     st.caption("Cload fixed to 50 fF")
 
@@ -385,6 +448,7 @@ with st.sidebar:
 
     st.divider()
 
+    # ---------- bornes SN/SP ----------
     st.subheader("SN/SP bounds + ratio")
     c1, c2 = st.columns(2)
     with c1:
@@ -394,13 +458,14 @@ with st.sidebar:
         sp_min = st.number_input("SP_MIN", 0.1, 20.0, 0.5, 0.1)
         sp_max = st.number_input("SP_MAX", 0.1, 50.0, 7.0, 0.1)
 
-    ratio_min = st.number_input("RATIO_MIN", 0.1, 10.0, 1.5, 0.1)  # default = 1.2
+    ratio_min = st.number_input("RATIO_MIN", 0.1, 10.0, 1.5, 0.1)
     ratio_max = st.number_input("RATIO_MAX", 0.1, 10.0, 3.0, 0.1)
     if ratio_min > ratio_max:
         st.error("RATIO_MIN must be <= RATIO_MAX")
 
     st.divider()
 
+    # ---------- RL ----------
     st.subheader("RL")
     n_envs = st.selectbox("Parallel envs", [1, 2, 4, 6, 8, 12], index=5)
     rl_steps = st.number_input("RL_STEPS", 50, 500000, 1500, 50)
@@ -430,11 +495,15 @@ with st.sidebar:
     st.subheader("Auto refresh")
     st.session_state.auto_refresh = st.checkbox("Auto refresh during run", value=True)
     st.session_state.auto_refresh_s = st.number_input("Interval (s)", 0.5, 30.0, 2.0, 0.5)
-# ---------- commands env ----------
 
-# ---- safety: ensure pdk_root exists even if sidebar got refactored ----
-if 'pdk_root' not in globals():
-    pdk_root = os.environ.get('PDK_ROOT', str(PROJECT_ROOT / 'pdks'))
+
+# ============================================================
+# Env “de base” passé aux scripts (prepare/eval/train)
+# ============================================================
+
+# Sécurité si le code sidebar change un jour
+if "pdk_root" not in globals():
+    pdk_root = os.environ.get("PDK_ROOT", str(PROJECT_ROOT / "pdks"))
 
 env_base = {
     "PDK_ROOT": pdk_root,
@@ -458,7 +527,11 @@ env_base = {
     "N_VECTORS": n_vectors,
 }
 
-# ---------- prepare / eval ----------
+
+# ============================================================
+# Actions: Prepare TB / Eval point
+# ============================================================
+
 if prep_tb:
     run_id_cmd = time.strftime("%Y%m%d_%H%M%S")
     log_path = st.session_state.log_path or (LOG_DIR / f"gui_cmd_{run_id_cmd}.log")
@@ -469,18 +542,24 @@ if prep_tb:
 if eval_point:
     run_id_cmd = time.strftime("%Y%m%d_%H%M%S")
     log_path = st.session_state.log_path or (LOG_DIR / f"gui_cmd_{run_id_cmd}.log")
-    # SN/SP eval values
+
+    # Valeurs SN/SP d’éval (si tu ajoutes un UI plus tard, ça sera ici)
     sn_eval = st.session_state.get("sn_eval", 1.0)
     sp_eval = st.session_state.get("sp_eval", 1.0)
+
     env_cmd = dict(env_base)
     env_cmd["SN"] = sn_eval
     env_cmd["SP"] = sp_eval
+
     rc = run_cmd(["scripts/run.sh", "scripts/eval_stdcell_point.py"], env_cmd, log_path)
     st.session_state.log_path = log_path
     st.success("Eval point OK (out/stdcell_last.json)" if rc == 0 else "Eval point FAILED (see log)")
 
 
-# ---------- Start/Stop ----------
+# ============================================================
+# Start / Stop training
+# ============================================================
+
 if start:
     if is_running(st.session_state.proc):
         st.warning("A run is already active. Stop it before starting a new one.")
@@ -490,10 +569,13 @@ if start:
         run_id = time.strftime("%Y%m%d_%H%M%S")
         log_path = LOG_DIR / f"gui_run_{run_id}.log"
 
-        # warm-start only for preset timing/power/area + strict default settings
-        ps = preset_short("Timing-focused" if preset == "Timing-focused" else
-                          "Power-focused" if preset == "Power-focused" else
-                          "Area-focused" if preset == "Area-focused" else "Custom")
+        # Warm-start uniquement pour presets connus + settings par défaut
+        ps = preset_short(
+            "Timing-focused" if preset == "Timing-focused" else
+            "Power-focused" if preset == "Power-focused" else
+            "Area-focused" if preset == "Area-focused" else
+            "Custom"
+        )
 
         defaults_ok = (
             ps in ("timing", "power", "area")
@@ -509,7 +591,7 @@ if start:
             and almost_equal(sp_max, 4.0)
             and almost_equal(tr_ps, 50.0)
             and almost_equal(tf_ps, 50.0)
-            and almost_equal(cl_ff, 50.0)  # default heavy in UI
+            and almost_equal(cl_ff, 50.0)
         )
 
         if allow_resume and defaults_ok:
@@ -535,9 +617,10 @@ if start:
             env["RESUME_MODEL"] = "1"
             env["LOAD_MODEL"] = str(MODEL_DIR / f"{tag}__sac")
 
-        # always prepare TB before training (more robust)
+        # Prépare TB avant de lancer les workers RL (plus robuste)
         run_cmd(["scripts/run.sh", "scripts/prepare_comb_cell.py"], env, log_path)
 
+        # On garde une config du run (utile pour reproduire)
         cfg_path = OUT_DIR / f"{tag}__config.json"
         cfg = {
             "run_id": run_id,
@@ -582,7 +665,10 @@ if stop:
     st.warning("Stopped.")
 
 
-# ---------- Auto refresh ----------
+# ============================================================
+# Auto refresh pendant un run
+# ============================================================
+
 if is_running(st.session_state.proc) and st.session_state.get("auto_refresh", False):
     if HAS_AUTOREFRESH:
         st_autorefresh(
@@ -591,7 +677,10 @@ if is_running(st.session_state.proc) and st.session_state.get("auto_refresh", Fa
         )
 
 
-# ---------- Main UI ----------
+# ============================================================
+# Main UI: Live / Charts / History
+# ============================================================
+
 tab_live, tab_charts, tab_history = st.tabs(["Live", "Charts", "History"])
 
 run_id = st.session_state.run_id
@@ -612,10 +701,7 @@ with tab_live:
         if log_path:
             st.code(tail_file(Path(log_path), n=260), language="text")
             st.caption(f"Log: {log_path}")
-            if is_running(st.session_state.proc):
-                st.markdown('<span class="badge">RUNNING</span>', unsafe_allow_html=True)
-            else:
-                st.markdown('<span class="badge">IDLE</span>', unsafe_allow_html=True)
+            st.markdown('<span class="badge">RUNNING</span>' if is_running(st.session_state.proc) else '<span class="badge">IDLE</span>', unsafe_allow_html=True)
         else:
             st.info("No run yet.")
 
@@ -654,6 +740,7 @@ with tab_live:
 
         st.divider()
         st.subheader("Artifacts")
+
         files = []
         if cfg_path and cfg_path.exists():
             files.append((cfg_path.name, cfg_path))
@@ -689,11 +776,10 @@ with tab_charts:
                 color=alt.Color("area:Q", title="area"),
                 tooltip=["sn:Q", "sp:Q", "tp_max:Q", "pstatic:Q", "area:Q", "score:Q", "corner:N"],
             ).properties(height=520)
-
             st.altair_chart(chart, use_container_width=True)
 
         elif ok_pts:
-            st.write(ok_pts[-20:])  # fallback if pandas/altair missing
+            st.write(ok_pts[-20:])
         else:
             st.info("No points collected yet (points.jsonl).")
 
@@ -724,6 +810,7 @@ with tab_history:
         for p in [pcfg, pbest, pmodel, pprog]:
             if p.exists():
                 files.append((p.name, p))
+
         if files:
             zbytes = make_artifact_zip(files)
             st.download_button("Download selected artifacts (.zip)", data=zbytes, file_name=f"{tag2}__artifacts.zip")
@@ -731,8 +818,17 @@ with tab_history:
         st.info("No __best.json found yet.")
 
 
-# record DONE event once
+# ============================================================
+# DONE event: on enregistre une fois quand le process se termine
+# ============================================================
+
 if st.session_state.proc is not None and (not is_running(st.session_state.proc)) and (not st.session_state.done_recorded):
     rc = st.session_state.proc.returncode
-    append_history({"event": "DONE", "run_id": st.session_state.run_id, "tag": st.session_state.tag, "returncode": rc, "ts": time.time()})
+    append_history({
+        "event": "DONE",
+        "run_id": st.session_state.run_id,
+        "tag": st.session_state.tag,
+        "returncode": rc,
+        "ts": time.time(),
+    })
     st.session_state.done_recorded = True

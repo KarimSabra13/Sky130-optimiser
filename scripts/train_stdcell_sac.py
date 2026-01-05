@@ -2,7 +2,6 @@ import json
 import os
 import time
 import subprocess
-
 from pathlib import Path
 
 from stable_baselines3 import SAC
@@ -13,7 +12,21 @@ from stable_baselines3.common.env_util import make_vec_env
 from skyopt.rl_stdcell_env import StdCellSnSpEnv
 
 
+# ============================================================
+# But de ce script
+# ============================================================
+# Entraîner un agent SAC pour trouver les meilleurs paramètres (SN, SP)
+# d’une cellule standard (SKY130) selon un score (timing/power/area).
+#
+# - Les réglages se font via des variables d’environnement (CELL, WT, WP, etc.)
+# - On peut lancer plusieurs environnements en parallèle (SubprocVecEnv)
+# - On affiche régulièrement le meilleur score trouvé
+# - On sauvegarde le modèle et le meilleur point en JSON
+# ============================================================
+
+
 def fenv():
+    """Construit un environnement StdCellSnSpEnv à partir des variables d’environnement."""
     cell = os.environ.get("CELL", "sky130_fd_sc_hd__and3_1")
     corner = os.environ.get("CORNER", "tt")
 
@@ -45,12 +58,18 @@ def fenv():
 
 
 def _json_default(o):
+    """Aide pour json.dumps : convertit proprement numpy et objets non sérialisables."""
     if hasattr(o, "tolist"):
         return o.tolist()
     return str(o)
 
 
 class LiveBestCallback(BaseCallback):
+    """
+    Callback appelé pendant l’entraînement.
+    Il suit le meilleur score vu jusqu’ici et affiche un statut régulièrement.
+    Il peut aussi écrire un fichier de progression en JSONL.
+    """
     def __init__(self, print_every: int = 10, progress_path: Path | None = None):
         super().__init__()
         self.print_every = int(print_every)
@@ -59,6 +78,7 @@ class LiveBestCallback(BaseCallback):
         self.progress_path = progress_path
 
     def _append_progress(self, rec: dict) -> None:
+        """Ajoute une ligne JSONL dans un fichier (si activé)."""
         if not self.progress_path:
             return
         try:
@@ -66,9 +86,14 @@ class LiveBestCallback(BaseCallback):
             with self.progress_path.open("a") as f:
                 f.write(json.dumps(rec, default=_json_default) + "\n")
         except Exception:
+            # On ne casse pas l’entraînement si l’écriture échoue
             pass
 
     def _on_step(self) -> bool:
+        """
+        Appelé à chaque step SB3.
+        On regarde infos[] (renvoyé par env.step) pour trouver le meilleur score.
+        """
         infos = self.locals.get("infos", [])
         if not infos:
             return True
@@ -76,6 +101,7 @@ class LiveBestCallback(BaseCallback):
         ok_infos = [i for i in infos if i and i.get("ok")]
         batch_best = None
 
+        # Meilleur du batch courant + mise à jour du meilleur global
         if ok_infos:
             batch_best = min(ok_infos, key=lambda x: float(x["score"]))
             sc = float(batch_best["score"])
@@ -83,6 +109,7 @@ class LiveBestCallback(BaseCallback):
                 self.best_score = sc
                 self.best_info = dict(batch_best)
 
+        # Affichage périodique
         if self.n_calls % self.print_every == 0:
             ok = len(ok_infos)
             n = len(infos)
@@ -113,20 +140,26 @@ class LiveBestCallback(BaseCallback):
                         f"batch_best=NA | global_best_score={self.best_score:.6f}",
                         flush=True,
                     )
+
         return True
 
 
 def _ensure_tb(cell: str) -> None:
+    """
+    Vérifie que le testbench tb.cir existe pour la cellule.
+    Si non, lance le script de préparation qui génère build/stdcell_auto/<cell>/tb.cir
+    """
     tb = Path("build/stdcell_auto") / cell / "tb.cir"
     if tb.exists():
         return
+
     env = os.environ.copy()
     env["CELL"] = cell
-    # FAMILY may be needed by prepare script, keep existing env if present
     subprocess.run(["bash", "-lc", "scripts/run.sh scripts/prepare_comb_cell.py"], env=env, check=True)
 
 
 def main():
+    """Point d’entrée : configure, entraîne, sauvegarde."""
     cell = os.environ.get("CELL", "sky130_fd_sc_hd__and3_1")
     n_envs = int(os.environ.get("N_ENVS", "12"))
     steps = int(os.environ.get("RL_STEPS", "2000"))
@@ -140,6 +173,7 @@ def main():
     resume = os.environ.get("RESUME_MODEL", "0").strip() == "1"
     load_model = os.environ.get("LOAD_MODEL", "").strip()
 
+    # Dossiers de sortie
     Path("models").mkdir(exist_ok=True)
     Path("out").mkdir(exist_ok=True)
 
@@ -147,14 +181,20 @@ def main():
     best_out = Path("out") / f"{tag}__best.json"
     progress_out = Path("out") / f"{tag}__progress.jsonl"
 
-    # Make sure TB exists BEFORE forking SubprocVecEnv workers
+    # Important : générer le TB avant de forker des process (SubprocVecEnv)
     _ensure_tb(cell)
 
+    # Environnements en parallèle si n_envs > 1
     vec_cls = SubprocVecEnv if n_envs > 1 else None
     env = make_vec_env(lambda: fenv(), n_envs=n_envs, vec_env_cls=vec_cls)
 
-    print(f"VecEnv={vec_cls.__name__ if vec_cls else 'DummyVecEnv'} n_envs={n_envs} cell={cell} tag={tag} resume={resume}", flush=True)
+    print(
+        f"VecEnv={vec_cls.__name__ if vec_cls else 'DummyVecEnv'} "
+        f"n_envs={n_envs} cell={cell} tag={tag} resume={resume}",
+        flush=True
+    )
 
+    # Option : reprendre un modèle existant
     model = None
     if resume:
         if load_model and Path(load_model + ".zip").exists():
@@ -164,6 +204,7 @@ def main():
             model = SAC.load(str(model_base), env=env)
             print(f"Loaded model: {model_base}.zip", flush=True)
 
+    # Sinon, création d’un nouveau modèle SAC
     if model is None:
         model = SAC(
             "MlpPolicy",
@@ -172,20 +213,25 @@ def main():
             learning_rate=lr,
             buffer_size=buffer_size,
             batch_size=batch_size,
-            gamma=0.0,
+            gamma=0.0,          # bandit 1-step : pas de futur à prendre en compte
             train_freq=1,
             gradient_steps=8,
             ent_coef="auto",
         )
 
+    # Callback pour suivre le meilleur point
     cb = LiveBestCallback(print_every=print_every, progress_path=progress_out)
+
+    # Entraînement
     t0 = time.time()
     model.learn(total_timesteps=steps, callback=cb)
     dt = time.time() - t0
 
+    # Sauvegarde modèle
     model.save(str(model_base))
     print(f"Saved: {model_base.with_suffix('.zip')} (elapsed {dt:.1f}s)", flush=True)
 
+    # Sauvegarde du meilleur point trouvé
     if cb.best_info:
         keep = [
             "ok", "cell", "sn", "sp",
